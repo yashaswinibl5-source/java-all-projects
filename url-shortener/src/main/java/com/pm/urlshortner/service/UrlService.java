@@ -17,6 +17,8 @@ import org.springframework.web.server.ResponseStatusException;
 import java.net.URI;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 @Service
 public class UrlService {
@@ -27,7 +29,11 @@ public class UrlService {
 
     private static final Logger LOG = LoggerFactory.getLogger(UrlService.class);
     private static final String CACHE_KEY_PREFIX = "url:";
+    private static final Pattern ALIAS_PATTERN = Pattern.compile("^[a-zA-Z0-9_-]{3,16}$");
     private static final Duration DEFAULT_CACHE_TTL = Duration.ofHours(24);
+    private static final Set<String> RESERVED_ALIASES = Set.of(
+            "api", "actuator", "swagger-ui", "v3", "error", "health"
+    );
 
     public UrlService(ShortUrlRepository shortUrlRepository, @Value("${url.base-url}") String baseUrl, StringRedisTemplate redisTemplate) {
         this.shortUrlRepository = shortUrlRepository;
@@ -37,20 +43,14 @@ public class UrlService {
 
     @Transactional
     public UrlResponse createShortUrl(CreateUrlRequest request) {
-      validateHttpUrl(request.originalUrl());
+        validateHttpUrl(request.originalUrl());
 
-      long nextCode = shortUrlRepository.getNextCodeSequence();
-      String shortcode = Base62Encoder.encode(nextCode);
+        String shortCode = determineShortCode(request.customAlias());
+        ShortUrl saved = shortUrlRepository.save(
+                new ShortUrl(shortCode, request.originalUrl(), request.expiresAt())
+        );
 
-      ShortUrl saved = shortUrlRepository.save(new ShortUrl(shortcode, request.originalUrl(), request.expiresAt()));
-
-      return new UrlResponse(
-              saved.getShortCode(),
-              baseUrl + "/" + saved.getShortCode(),
-              saved.getOriginalUrl(),
-              saved.getCreatedAt(),
-              saved.getExpiresAt()
-      );
+        return toResponse(saved);
     }
 
     private void validateHttpUrl(String rawUrl) {
@@ -93,6 +93,62 @@ public class UrlService {
         }
 
         return shortUrl.getOriginalUrl();
+    }
+
+    @Transactional(readOnly = true)
+    public UrlResponse getUrlDetails(String shortCode) {
+        return toResponse(findActiveUrl(shortCode));
+    }
+
+    @Transactional
+    public void deleteShortUrl(String shortCode) {
+        ShortUrl shortUrl = shortUrlRepository.findByShortCode(shortCode)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Short URL not found"));
+
+        shortUrlRepository.delete(shortUrl);
+        redisTemplate.delete(CACHE_KEY_PREFIX + shortCode); // Evict stale cache!
+        LOG.info("Deleted {} and evicted Redis cache", shortCode);
+    }
+
+    private ShortUrl findActiveUrl(String shortCode) {
+        ShortUrl shortUrl = shortUrlRepository.findByShortCode(shortCode)
+                .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Short URL not found"));
+
+        if (shortUrl.isExpired()) {
+            throw new ResponseStatusException(HttpStatus.GONE, "Short URL has expired");
+        }
+        return shortUrl;
+    }
+
+    private String determineShortCode(String customAlias) {
+        if (customAlias == null || customAlias.isBlank()) {
+            return Base62Encoder.encode(shortUrlRepository.getNextCodeSequence());
+        }
+
+        String alias = customAlias.trim();
+        if (!ALIAS_PATTERN.matcher(alias).matches()) {
+            throw new ResponseStatusException(
+                    HttpStatus.BAD_REQUEST,
+                    "Custom alias must be 3-16 characters (letters, numbers, '-' or '_')"
+            );
+        }
+        if (RESERVED_ALIASES.contains(alias.toLowerCase())) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "This alias is reserved");
+        }
+        if (shortUrlRepository.findByShortCode(alias).isPresent()) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "Custom alias is already in use");
+        }
+        return alias;
+    }
+
+    private UrlResponse toResponse(ShortUrl shortUrl) {
+        return new UrlResponse(
+                shortUrl.getShortCode(),
+                baseUrl + "/" + shortUrl.getShortCode(),
+                shortUrl.getOriginalUrl(),
+                shortUrl.getCreatedAt(),
+                shortUrl.getExpiresAt()
+        );
     }
 
     private Duration computeCacheTtl(Instant expiresAt) {

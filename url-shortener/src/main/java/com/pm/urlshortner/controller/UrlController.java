@@ -49,6 +49,19 @@ public class UrlController {
         return ResponseEntity.ok(analyticsService.getAnalytics(shortCode));
     }
 
+
+
+    @GetMapping("/api/v1/urls/{shortCode}")
+    public ResponseEntity<UrlResponse> getUrlDetails(@PathVariable String shortCode) {
+        return ResponseEntity.ok(urlService.getUrlDetails(shortCode));
+    }
+
+    @DeleteMapping("/api/v1/urls/{shortCode}")
+    public ResponseEntity<Void> deleteShortUrl(@PathVariable String shortCode) {
+        urlService.deleteShortUrl(shortCode);
+        return ResponseEntity.noContent().build();
+    }
+
     private String extractClientIp(HttpServletRequest request) {
         String forwarded = request.getHeader("X-Forwarded-For");
         if (forwarded != null && !forwarded.isBlank()) {
